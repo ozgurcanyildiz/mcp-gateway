@@ -144,6 +144,8 @@ Start in `monitor` mode for a day, read the audit log, then switch to `enforce`.
 - Images and binary resources pass through unscanned.
 - The client sees only tools. Upstream prompts and resources are not proxied yet.
 - Streaming progress notifications from upstream servers are not forwarded.
+- Elicitation requests from upstream servers are not forwarded yet. A tool that asks the user for
+  confirmation (such as homelab-mcp's `restart_container`) fails closed behind the gateway.
 
 ## Development
 
