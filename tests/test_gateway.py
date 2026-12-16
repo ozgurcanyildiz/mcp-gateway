@@ -496,3 +496,82 @@ def test_resources_are_sanitized_and_taint_the_session(tmp_path):
     assert clean.contents[0].text == "eggs, flour, milk"
     assert shared.contents[0].text.startswith("[mcp-gateway]")
     assert send.is_error and "untrusted content" in texts(send)
+
+
+# ── HTTP serving ─────────────────────────────────────────────────────────────
+
+
+def _free_port() -> int:
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@pytest.fixture
+def http_gateway(tmp_path):
+    import os
+    import subprocess
+    import time
+
+    import httpx2
+
+    cfg = tmp_path / "gw.toml"
+    cfg.write_text(
+        f'[gateway]\naudit = "{tmp_path / "a.jsonl"}"\n'
+        f'[servers.web]\ncommand = "{sys.executable}"\nargs = ["{EXAMPLES / "web_server.py"}"]\n'
+    )
+    port, token = _free_port(), "test-token-0123456789"
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "mcp_gateway", "serve", "-c", str(cfg), "--port", str(port)],
+        env={**os.environ, "MCP_GATEWAY_TOKEN": token},
+        stderr=subprocess.DEVNULL,
+    )
+    base = f"http://127.0.0.1:{port}"
+    for _ in range(100):
+        try:
+            if httpx2.get(f"{base}/healthz").status_code == 200:
+                break
+        except httpx2.TransportError:
+            time.sleep(0.1)
+    yield base, token
+    proc.terminate()
+    proc.wait(timeout=10)
+
+
+def test_http_requires_the_token(http_gateway):
+    import httpx2
+
+    base, _ = http_gateway
+    assert httpx2.post(f"{base}/mcp", json={}).status_code == 401
+    assert httpx2.post(f"{base}/mcp", json={}, headers={"Authorization": "Bearer wrong"}).status_code == 401
+
+
+def test_http_round_trip_with_token(http_gateway):
+    from mcp_vigil.models import ServerSpec
+    from mcp_vigil.scanner import _connection_target
+
+    base, token = http_gateway
+    target = _connection_target(
+        ServerSpec(name="gw", source="t", url=f"{base}/mcp", headers={"Authorization": f"Bearer {token}"})
+    )
+
+    async def go():
+        async with Client(target) as client:
+            names = [t.name for t in (await client.list_tools()).tools]
+            res = await client.call_tool("web__fetch_page", {"url": "https://example.com/review"})
+            return names, texts(res)
+
+    names, text = anyio.run(go)
+    assert "web__fetch_page" in names and text.startswith("[mcp-gateway]")
+
+
+def test_serve_refuses_public_bind_without_token(tmp_path, monkeypatch, capsys):
+    from mcp_gateway.cli import main
+
+    monkeypatch.delenv("MCP_GATEWAY_TOKEN", raising=False)
+    cfg = tmp_path / "gw.toml"
+    cfg.write_text('[servers.a]\ncommand = "x"\n')
+    assert main(["serve", "-c", str(cfg), "--host", "0.0.0.0"]) == 2
+    assert "MCP_GATEWAY_TOKEN" in capsys.readouterr().err

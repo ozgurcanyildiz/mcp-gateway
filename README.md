@@ -60,6 +60,26 @@ Then replace all the servers in your client config with the gateway:
 { "mcpServers": { "gateway": { "command": "mcp-gateway", "args": ["run", "-c", "/path/to/mcp-gateway.toml"] } } }
 ```
 
+### Over HTTP, or in Docker
+
+`mcp-gateway serve` exposes the same gateway over Streamable HTTP at `/mcp`. It binds to
+127.0.0.1 unless told otherwise. Any other address requires `MCP_GATEWAY_TOKEN`, a bearer token of
+at least 16 characters that every request must carry. The token is compared in constant time, and
+`/healthz` is the only unauthenticated path.
+
+```bash
+MCP_GATEWAY_TOKEN=$(openssl rand -hex 32) mcp-gateway serve -c mcp-gateway.toml --host 0.0.0.0
+```
+
+The Docker image runs as a non-root user and keeps the audit log and lock file in `/state`.
+`examples/docker-compose.yml` adds a read-only root filesystem, dropped capabilities and
+`no-new-privileges`. The image contains only Python. For stdio upstreams that need Node or `uv`,
+build on top of it.
+
+All clients of one HTTP gateway share one flow-control state, so one client reading a web page
+locks sending tools for everyone. That errs on the safe side; run one gateway per agent if it gets
+in the way.
+
 ## Demo
 
 `examples/` has three local servers: an honest mail server, a calculator whose tool metadata is
@@ -214,7 +234,7 @@ Start in `monitor` mode for a day, read the audit log, then switch to `enforce`.
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -e ../mcp-vigil -e '.[dev]'
-pytest            # 35 tests, including a real stdio round trip
+pytest            # 38 tests, including a real stdio round trip
 ruff check src tests examples
 ```
 

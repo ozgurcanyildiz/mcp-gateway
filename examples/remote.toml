@@ -1,0 +1,10 @@
+[gateway]
+lock = "/state/mcp-gateway.lock.json"
+audit = "/state/audit.jsonl"
+
+[flow]
+mode = "block"
+
+[servers.docs]
+url = "https://docs.example.com/mcp"
+headers = { Authorization = "Bearer ${DOCS_TOKEN}" }

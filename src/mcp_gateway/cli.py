@@ -43,6 +43,34 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_serve(args: argparse.Namespace) -> int:
+    import os
+
+    import uvicorn
+
+    from .http import TOKEN_ENV, build_app, is_loopback
+
+    config = _load(args.config)
+    token = os.environ.get(TOKEN_ENV)
+    if not token and not is_loopback(args.host):
+        print(
+            f"mcp-gateway: set {TOKEN_ENV} to serve on {args.host}; without it only loopback is allowed",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        app = build_app(build_server(config), args.host, token)
+    except ValueError as exc:
+        print(f"mcp-gateway: {exc}", file=sys.stderr)
+        return 2
+    print(
+        f"mcp-gateway: http://{args.host}:{args.port}/mcp ({'token required' if token else 'no token'})",
+        file=sys.stderr,
+    )
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    return 0
+
+
 async def _started(config) -> Gateway:
     gw = Gateway(config)
     await gw.start()
@@ -186,6 +214,10 @@ def main(argv: list[str] | None = None) -> int:
 
     r = sub.add_parser("run", help="serve the gateway over stdio (what your MCP client launches)")
     with_config(r)
+    sv = sub.add_parser("serve", help="serve the gateway over Streamable HTTP (for remote or shared use)")
+    with_config(sv)
+    sv.add_argument("--host", default="127.0.0.1")
+    sv.add_argument("--port", type=int, default=8766)
     c = sub.add_parser("check", help="connect to every upstream and show what would be exposed or quarantined")
     with_config(c)
     c.add_argument("--json", action="store_true")
@@ -197,7 +229,9 @@ def main(argv: list[str] | None = None) -> int:
     i.add_argument("--force", action="store_true")
 
     args = p.parse_args(argv)
-    return {"run": cmd_run, "check": cmd_check, "pin": cmd_pin, "init": cmd_init}[args.command](args)
+    return {"run": cmd_run, "serve": cmd_serve, "check": cmd_check, "pin": cmd_pin, "init": cmd_init}[args.command](
+        args
+    )
 
 
 if __name__ == "__main__":

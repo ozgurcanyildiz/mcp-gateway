@@ -17,3 +17,12 @@ jobs:
       - name: Demo
         working-directory: examples
         run: mcp-gateway check -c demo.toml || test $? -eq 1
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t mcp-gateway:ci .
+      - name: Refuses a public bind without a token
+        run: |
+          echo '[servers.a]' > /tmp/gw.toml; echo 'url = "http://127.0.0.1:9/mcp"' >> /tmp/gw.toml
+          ! docker run --rm -v /tmp/gw.toml:/config/mcp-gateway.toml:ro mcp-gateway:ci
