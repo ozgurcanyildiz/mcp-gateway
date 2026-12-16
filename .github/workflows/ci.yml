@@ -13,6 +13,7 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: pip install "mcp-vigil @ git+https://github.com/ozgurcanyildiz/mcp-vigil" -e '.[dev]'
       - run: ruff check src tests examples
+      - run: mypy src --ignore-missing-imports
       - run: pytest
       - name: Demo
         working-directory: examples

@@ -213,8 +213,8 @@ class Gateway:
         for up in self.upstreams.values():
             if up.client is None:
                 continue
-            for name, tool in up.tools.items():
-                exposed = ExposedTool(up.spec.name, tool)
+            for name, upstream_tool in up.tools.items():
+                exposed = ExposedTool(up.spec.name, upstream_tool)
                 if (up.spec.name, name) in hidden or (up.spec.name, "*") in hidden:
                     continue
                 reason = self._policy_denies(exposed)
@@ -319,7 +319,7 @@ class Gateway:
             self.audit.write(name, arguments, "error", _ms(t0), str(exc))
             return _text(f"[mcp-gateway] upstream server '{ex.server}' failed: {type(exc).__name__}", error=True)
         if isinstance(result, types.InputRequiredResult):
-            asks = "; ".join(getattr(r.params, "message", "") for r in result.input_requests.values())
+            asks = "; ".join(getattr(r.params, "message", "") for r in (result.input_requests or {}).values())
             self.audit.write(name, arguments, "input_required", _ms(t0), asks[:300])
             return result
 
@@ -450,7 +450,8 @@ class Gateway:
             if ctx is None or schema is None:
                 return DECLINE
             try:
-                return await ctx.session.elicit_form(vetted.message, schema, related_request_id=ctx.request_id)
+                message = getattr(vetted, "message", "")
+                return await ctx.session.elicit_form(message, schema, related_request_id=ctx.request_id)
             except Exception:
                 return DECLINE  # the client cannot ask the user: fail closed
 

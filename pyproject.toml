@@ -15,7 +15,7 @@ keywords = ["mcp", "model-context-protocol", "security", "prompt-injection", "ai
 dependencies = ["mcp>=2.3,<3", "anyio>=4.9", "mcp-vigil>=0.1"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.6"]
+dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.13"]
 
 [project.scripts]
 mcp-gateway = "mcp_gateway.cli:main"

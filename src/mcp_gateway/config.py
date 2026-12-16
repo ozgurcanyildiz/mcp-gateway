@@ -42,6 +42,7 @@ from __future__ import annotations
 import os
 import re
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -91,9 +92,9 @@ class GatewayConfig:
         return self.mode == "enforce"
 
 
-def expand_env(value: str, environ: dict[str, str] | None = None) -> str:
-    environ = os.environ if environ is None else environ
-    return ENV_REF.sub(lambda m: environ.get(m.group(1), ""), value)
+def expand_env(value: str, environ: Mapping[str, str] | None = None) -> str:
+    env: Mapping[str, str] = os.environ if environ is None else environ
+    return ENV_REF.sub(lambda m: env.get(m.group(1), ""), value)
 
 
 def _strs(value: Any, where: str) -> list[str]:
