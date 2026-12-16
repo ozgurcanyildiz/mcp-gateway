@@ -37,7 +37,7 @@ everything they return from the outside world.
 | T8 | **Consent bypass.** A destructive action runs without the user agreeing. | A restart tool called by a manipulated model. | Upstream confirmations are relayed, never auto-accepted. A client that cannot ask fails closed. | The user approving a request they did not read. |
 | T9 | **Abuse volume.** A looping or manipulated agent hammers a server. | Hundreds of calls a minute. | Per-gateway rate limit. | None within the limit. |
 | T10 | **Unauthorized access to an HTTP gateway.** | Gateway exposed on a LAN. | Loopback by default. Any other bind needs a bearer token of at least 16 characters, compared in constant time. | Token theft; no TLS in-process (use a reverse proxy). |
-| T11 | **Repudiation.** No record of what the agent did. | | JSONL audit log of every call, refusal and question, with arguments redacted. Created with mode 0600. | The log is not tamper-evident (no hash chain). |
+| T11 | **Repudiation and log tampering.** No trustworthy record of what the agent did. | Someone deletes the line showing an email was sent. | JSONL audit log of every call, refusal and question, with arguments redacted and mode 0600. Records are hash-chained (HMAC when `MCP_GATEWAY_AUDIT_KEY` is set), and `mcp-gateway verify-audit` reports the first broken link. | Records cut off the end, unless the head hash is kept elsewhere. |
 
 ## Out of scope
 

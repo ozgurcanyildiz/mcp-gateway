@@ -141,6 +141,22 @@ def cmd_pin(args: argparse.Namespace) -> int:
     return anyio.run(go)
 
 
+def cmd_verify_audit(args: argparse.Namespace) -> int:
+    from .audit import verify
+
+    try:
+        ok, count, info = verify(args.path)
+    except FileNotFoundError:
+        print(f"mcp-gateway: {args.path}: not found", file=sys.stderr)
+        return 2
+    if ok:
+        print(f"ok: {count} records, chain intact. head {info}")
+        print("Keep the head hash elsewhere to detect records cut off the end later.")
+        return 0
+    print(f"TAMPERED: {info} ({count} records verified before it)")
+    return 1
+
+
 def _toml_str(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
@@ -223,15 +239,22 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--json", action="store_true")
     pn = sub.add_parser("pin", help="record the current tool definitions in the lock file")
     with_config(pn)
+    va = sub.add_parser("verify-audit", help="check that the audit log's hash chain is intact")
+    va.add_argument("path", type=Path)
     i = sub.add_parser("init", help="create a gateway config from an existing MCP client config")
     i.add_argument("--from", dest="source", type=Path, required=True)
     i.add_argument("-o", "--output", type=Path, default=Path(DEFAULT_CONFIG))
     i.add_argument("--force", action="store_true")
 
     args = p.parse_args(argv)
-    return {"run": cmd_run, "serve": cmd_serve, "check": cmd_check, "pin": cmd_pin, "init": cmd_init}[args.command](
-        args
-    )
+    return {
+        "run": cmd_run,
+        "serve": cmd_serve,
+        "check": cmd_check,
+        "pin": cmd_pin,
+        "init": cmd_init,
+        "verify-audit": cmd_verify_audit,
+    }[args.command](args)
 
 
 if __name__ == "__main__":

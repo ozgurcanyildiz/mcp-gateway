@@ -26,8 +26,9 @@ server to the client and an MCP client to each upstream server, and it guards bo
 - **Prompts and resources too:** upstream prompts are screened like tools and namespaced
   (`server__prompt`). Resource contents are sanitized like tool results, and a flagged resource
   taints the session. Two servers claiming the same resource URI is treated as shadowing.
-- **Always:** every call is written to a JSONL audit log (arguments redacted), and the
-  `gateway__status` tool shows what was quarantined and why.
+- **Always:** every call is written to a tamper-evident JSONL audit log. Each record holds the
+  hash (or HMAC) of the one before, `mcp-gateway verify-audit` checks the chain, and arguments are
+  redacted. The `gateway__status` tool shows what was quarantined and why.
 
 Metadata scanners catch attacks in *what a server says about itself*. The harder attacks arrive
 in *data*: the README of a repository, an issue comment, a fetched page. Only something sitting on
@@ -240,7 +241,7 @@ The full threat model, with each threat, its control and the residual risk, is i
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -e ../mcp-vigil -e '.[dev]'
-pytest            # 38 tests, including a real stdio round trip
+pytest            # 42 tests, including a real stdio round trip
 ruff check src tests examples
 ```
 

@@ -575,3 +575,49 @@ def test_serve_refuses_public_bind_without_token(tmp_path, monkeypatch, capsys):
     cfg.write_text('[servers.a]\ncommand = "x"\n')
     assert main(["serve", "-c", str(cfg), "--host", "0.0.0.0"]) == 2
     assert "MCP_GATEWAY_TOKEN" in capsys.readouterr().err
+
+
+# ── tamper-evident audit log ─────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("key", [None, b"k" * 32])
+def test_audit_chain_detects_edits_and_deletions(tmp_path, key):
+    from mcp_gateway.audit import AuditLog, verify
+
+    path = tmp_path / "a.jsonl"
+    log = AuditLog(path, key=key)
+    for i in range(4):
+        log.write("t", {"i": i}, "ok", 0)
+    AuditLog(path, key=key).write("t", {"i": 4}, "ok", 0)  # a restart continues the same chain
+    ok, count, _ = verify(path, key=key)
+    assert ok and count == 5
+
+    lines = path.read_text().splitlines()
+    edited = lines[:]
+    edited[2] = edited[2].replace('"ok"', '"denied"')
+    path.write_text("\n".join(edited) + "\n")
+    ok, count, info = verify(path, key=key)
+    assert not ok and count == 3 and "line 4" in info
+
+    path.write_text("\n".join(lines[:1] + lines[2:]) + "\n")
+    assert not verify(path, key=key)[0]
+
+
+def test_hmac_chain_needs_the_key(tmp_path):
+    from mcp_gateway.audit import AuditLog, verify
+
+    path = tmp_path / "a.jsonl"
+    AuditLog(path, key=b"secret-key-123456").write("t", {}, "ok", 0)
+    AuditLog(path, key=b"secret-key-123456").write("t", {}, "ok", 0)
+    assert verify(path, key=b"secret-key-123456")[0]
+    assert not verify(path, key=b"wrong-key-0000000")[0]
+
+
+def test_verify_audit_cli(tmp_path, capsys):
+    from mcp_gateway.audit import AuditLog
+    from mcp_gateway.cli import main
+
+    path = tmp_path / "a.jsonl"
+    AuditLog(path, key=b"").write("t", {}, "ok", 0)
+    assert main(["verify-audit", str(path)]) == 0
+    assert "chain intact" in capsys.readouterr().out
