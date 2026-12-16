@@ -42,6 +42,17 @@ the path of every tool result can see those; that is what this gateway is for.
                                      └─ audit.jsonl
 ```
 
+## See it work
+
+```bash
+python examples/demo_session.py
+```
+
+The script plays a manipulated agent against three local example servers. Everything runs on your
+machine and nothing is sent anywhere.
+
+![Demo: poisoned tools hidden, injected page annotated, exfiltration blocked, key redacted, audit log](docs/demo.png)
+
 ## Quick start
 
 ```bash

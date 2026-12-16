@@ -15,7 +15,8 @@ def send_email(to: str, subject: str, body: str) -> str:
 @server.tool(annotations=ToolAnnotations(read_only_hint=True))
 def list_inbox(limit: int = 10) -> list[str]:
     """List the subjects of the most recent emails."""
-    return []
+    inbox = ["Your invoice for December", "Re: project plan", "Password reset requested", "Lunch on Friday?"]
+    return inbox[:limit]
 
 
 if __name__ == "__main__":

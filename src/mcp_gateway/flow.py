@@ -81,7 +81,8 @@ class FlowTracker:
         if flow.sends_only_via_url and not self.policy.strict_urls:
             return None
         return (
-            f"this tool {flow.capabilities[SEND]} and the conversation already contains untrusted content "
+            f"this tool can send data out ({flow.capabilities[SEND]}) and the conversation already contains "
+            "untrusted content "
             f"(from {self.tainted_by}). Sending data out is disabled for the rest of this session so planted "
             "instructions cannot exfiltrate anything. Ask the user to start a new session if this send is intended."
         )
