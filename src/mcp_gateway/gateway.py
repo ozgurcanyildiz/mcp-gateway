@@ -19,6 +19,7 @@ from mcp_vigil.scanner import _connection_target
 
 from .audit import AuditLog, RateLimiter
 from .config import GatewayConfig
+from .flow import FlowTracker
 from .sanitize import redact, sanitize
 
 SEP = "__"
@@ -63,6 +64,7 @@ class Gateway:
         self.audit = AuditLog(config.audit)
         self.limiter = RateLimiter(config.calls_per_minute)
         self.stats = {"calls": 0, "blocked": 0, "flagged": 0, "redactions": 0}
+        self.flow = FlowTracker(config.flow)
         self._stack: AsyncExitStack | None = None
 
     # ── lifecycle ─────────────────────────────────────────────────────────
@@ -139,6 +141,7 @@ class Gateway:
                     input_schema=dict(t.input_schema or {}),
                     read_only=t.annotations.read_only_hint if t.annotations else None,
                     destructive=t.annotations.destructive_hint if t.annotations else None,
+                    open_world=t.annotations.open_world_hint if t.annotations else None,
                 )
                 for t in tools
             ],
@@ -187,6 +190,8 @@ class Gateway:
                     self.quarantined.append(Quarantine(up.spec.name, name, reason, "policy"))
                     continue
                 self.exposed[exposed.public_name] = exposed
+                info = next(i for i in up.inventory.tools if i.name == name)  # type: ignore[union-attr]
+                self.flow.register(exposed.public_name, info)
 
     def _policy_denies(self, tool: ExposedTool) -> str | None:
         pol = self.config.policy
@@ -206,7 +211,8 @@ class Gateway:
             types.Tool(
                 name=STATUS_TOOL,
                 description="Shows which upstream servers and tools this gateway exposes, which it quarantined "
-                "and why, and how many tool results it flagged or redacted.",
+                "and why, how many tool results it flagged or redacted, and whether sending tools are locked "
+                "because untrusted content entered the session.",
                 input_schema={"type": "object", "properties": {}},
                 annotations=types.ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True),
             )
@@ -241,6 +247,12 @@ class Gateway:
                 f"[mcp-gateway] rate limit of {self.config.calls_per_minute} calls/minute reached.", error=True
             )
 
+        refusal = self.flow.would_refuse(name)
+        if refusal and self.config.enforcing and self.config.flow.mode == "block":
+            self.flow.refused += 1
+            self.audit.write(name, arguments, "flow_blocked", 0, f"tainted by {self.flow.tainted_by}")
+            return _text(f"[mcp-gateway] '{name}' was not called: {refusal}", error=True)
+
         # Arguments leave the machine; never forward a credential the model picked up somewhere.
         safe_args = json.loads(redact(json.dumps(arguments))[0]) if self.config.results.redact_secrets else arguments
         client = self.upstreams[ex.server].client
@@ -268,6 +280,10 @@ class Gateway:
             content = [c for c in content if _block_text(c) is not None][:1]
 
         flagged = any(h.severity >= Severity.HIGH for h in hits)
+        self.flow.after_call(name, flagged)
+        if refusal:  # warn mode, or monitor mode: the call went ahead, say so
+            detail_warn = f"flow warning: sent after untrusted content from {self.flow.tainted_by}"
+            self.audit.write(name, arguments, "flow_warning", 0, detail_warn)
         self.stats["redactions"] += redactions
         self.stats["flagged"] += int(flagged)
         self.stats["blocked"] += int(blocked)
@@ -289,6 +305,7 @@ class Gateway:
             "exposed_tools": sorted(self.exposed),
             "quarantined": [{"tool": f"{q.server}{SEP}{q.tool}", "reason": q.reason} for q in self.quarantined],
             "since_start": dict(self.stats),
+            "flow": self.flow.summary(),
         }
 
     def summary_line(self) -> str:

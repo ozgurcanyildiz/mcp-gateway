@@ -71,6 +71,15 @@ def cmd_check(args: argparse.Namespace) -> int:
                     print("\nquarantined:")
                     for q in status["quarantined"]:
                         print(f"  - {q['tool']:<40} {q['reason']}")
+                fl = status["flow"]
+                if fl["mode"] != "off" and fl["sending_tools"]:
+                    print(f"\nflow control ({fl['mode']}): after any of these returns untrusted content")
+                    print("  " + ", ".join(fl["untrusted_input_tools"] or ["(none)"]))
+                    print("these sending tools are locked for the rest of the session:")
+                    print("  " + ", ".join(fl["sending_tools"]))
+                    if fl["url_tools_left_open"]:
+                        print("left open (they only send through the URL they fetch; set flow.strict_urls to lock):")
+                        print("  " + ", ".join(fl["url_tools_left_open"]))
                 notable = [f for f in gw.findings if f.severity >= Severity.MEDIUM]
                 if notable:
                     print("\nfindings (medium and above):")
@@ -135,6 +144,9 @@ def cmd_init(args: argparse.Namespace) -> int:
         "",
         "[results]",
         'on_injection = "annotate"',
+        "",
+        "[flow]",
+        'mode = "block"         # lock sending tools once untrusted content has been read',
         "",
     ]
     for spec in specs:

@@ -16,6 +16,11 @@ read_only = false                    # true: expose only tools annotated readOnl
 
 [results]
 on_injection = "annotate"            # "annotate" | "block" | "allow"
+
+[flow]
+mode = "block"                       # after untrusted input: "block" sending tools | "warn" | "off"
+send = ["notes__share"]              # override the classifier where it guesses wrong
+trusted = ["docs__*"]
 redact_secrets = true
 strip_invisible = true
 
@@ -42,6 +47,8 @@ from pathlib import Path
 from typing import Any
 
 from mcp_vigil.models import ServerSpec, Severity
+
+from .flow import FlowPolicy
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,40}$")
 ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -77,6 +84,7 @@ class GatewayConfig:
     connect_timeout: float = 30.0
     policy: Policy = field(default_factory=Policy)
     results: ResultPolicy = field(default_factory=ResultPolicy)
+    flow: FlowPolicy = field(default_factory=FlowPolicy)
 
     @property
     def enforcing(self) -> bool:
@@ -163,6 +171,18 @@ def parse(data: dict[str, Any], source: str = "<config>", base: Path | None = No
             redact_secrets=bool(res.get("redact_secrets", True)),
             strip_invisible=bool(res.get("strip_invisible", True)),
         ),
+    )
+    fl = data.get("flow", {})
+    flow_mode = fl.get("mode", "block")
+    if flow_mode not in {"block", "warn", "off"}:
+        raise ConfigError("flow.mode must be 'block', 'warn' or 'off'")
+    cfg.flow = FlowPolicy(
+        mode=flow_mode,
+        untrusted=_strs(fl.get("untrusted"), "flow.untrusted"),
+        private=_strs(fl.get("private"), "flow.private"),
+        send=_strs(fl.get("send"), "flow.send"),
+        trusted=_strs(fl.get("trusted"), "flow.trusted"),
+        strict_urls=bool(fl.get("strict_urls", False)),
     )
     if gw.get("audit"):
         cfg.audit = path(gw["audit"])  # type: ignore[assignment]

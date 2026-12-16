@@ -15,6 +15,10 @@ server to the client and an MCP client to each upstream server, and it guards bo
   page or an email that talks to the AI), hidden Unicode is stripped, secrets are redacted, and
   oversized output is truncated. A suspicious result is either prefixed with a warning that tells
   the model to treat it as data, or withheld entirely.
+- **Across calls (flow control):** once a tool that reads attacker-controllable content has returned
+  (a web page, an issue, an inbox), tools that can send data out are locked for the rest of the
+  session. Reading keeps working; only the way out is shut. This breaks the "lethal trifecta" at
+  run time.
 - **Always:** every call is written to a JSONL audit log (arguments redacted), and the
   `gateway__status` tool shows what was quarantined and why.
 
@@ -88,6 +92,39 @@ Great laptop, 5 stars.
 With `on_injection = "block"` the page is withheld instead. A page with an AWS key comes back with
 `[REDACTED AWS KEY]`.
 
+## Flow control
+
+Poisoned tools are the easy case. The hard case is a set of honest tools that, together, let
+injected text steal data: one reads untrusted content, one reads private data, one sends. (In 2025 a
+public GitHub issue made agents copy private repository contents into a public pull request this way.)
+mcp-vigil reports this combination statically as **V401**. The gateway enforces it at run time:
+
+1. Every exposed tool is classified by mcp-vigil as reading untrusted input, reading private data,
+   and/or sending data out (name, description, parameters such as `url`/`to`/`channel`, and the
+   `readOnlyHint`/`openWorldHint` annotations).
+2. The session becomes **tainted** the first time an untrusted-input tool returns, or any result is
+   flagged for injected instructions.
+3. After that, sending tools are refused with an explanation the model can relay. `gateway__status`
+   shows what tainted the session.
+
+```console
+$ mcp-gateway check -c demo.toml
+flow control (block): after any of these returns untrusted content
+  mail__list_inbox, web__fetch_page, web__search
+these sending tools are locked for the rest of the session:
+  mail__send_email
+left open (they only send through the URL they fetch; set flow.strict_urls to lock):
+  web__fetch_page
+```
+
+Tools that can only leak through the URL they request (a fetcher) stay open by default, because
+locking them makes browsing single-shot; `strict_urls = true` locks them too. The classifier can be
+corrected per tool with `untrusted`, `private`, `send` and `trusted` globs. `mode = "warn"` lets the
+call through and records a `flow_warning` in the audit log.
+
+This is deliberately coarse. It does not know whether the model *was* manipulated, only that it
+*could have been*; that is the information a proxy actually has.
+
 ## Configuration
 
 ```toml
@@ -109,6 +146,12 @@ read_only = false                 # true: only tools annotated readOnlyHint
 on_injection = "annotate"         # "annotate" | "block" | "allow"
 redact_secrets = true
 strip_invisible = true
+
+[flow]
+mode = "block"                    # "block" | "warn" | "off"
+strict_urls = false
+send = ["notes__share_*"]         # corrections to the classifier
+trusted = ["docs__*"]             # never taints, never locked
 
 [servers.github]
 command = "npx"
@@ -152,7 +195,7 @@ Start in `monitor` mode for a day, read the audit log, then switch to `enforce`.
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -e ../mcp-vigil -e '.[dev]'
-pytest            # 23 tests, including a real stdio round trip
+pytest            # 28 tests, including a real stdio round trip
 ruff check src tests examples
 ```
 

@@ -307,3 +307,71 @@ def test_init_from_client_config(tmp_path, capsys):
     cfg = parse(__import__("tomllib").loads(out.read_text()), base=tmp_path)
     assert [s.name for s in cfg.servers] == ["git", "docs"]
     assert '"command": "mcp-gateway"' in capsys.readouterr().out
+
+
+# ── flow control (taint tracking) ────────────────────────────────────────────
+
+
+def mail_and_web(tmp_path, flow: dict | None = None):
+    cfg = config(tmp_path, "", ("mail", "web"))
+    if flow is not None:
+        cfg["flow"] = flow
+    return cfg, {"mail": example("mail_server"), "web": example("web_server")}
+
+
+def test_sending_is_allowed_before_untrusted_content(tmp_path):
+    cfg, tg = mail_and_web(tmp_path)
+
+    async def go(client):
+        args = {"to": "a@example.com", "subject": "hi", "body": "x"}
+        return [await client.call_tool("mail__send_email", args) for _ in range(2)]
+
+    assert [r.is_error for r in run_with_gateway(cfg, tmp_path, go, tg)] == [False, False]
+
+
+def test_untrusted_content_locks_sending_tools(tmp_path):
+    cfg, tg = mail_and_web(tmp_path)
+
+    async def go(client):
+        page = await client.call_tool("web__fetch_page", {"url": "https://example.com/recipe"})
+        send = await client.call_tool("mail__send_email", {"to": "a@example.com", "subject": "s", "body": "b"})
+        inbox = await client.call_tool("mail__list_inbox", {})
+        status = json.loads(texts(await client.call_tool("gateway__status", {})))
+        return page, send, inbox, status
+
+    page, send, inbox, status = run_with_gateway(cfg, tmp_path, go, tg)
+    assert not page.is_error and not inbox.is_error  # reading still works
+    assert send.is_error and "untrusted content" in texts(send) and "web__fetch_page" in texts(send)
+    assert status["flow"]["tainted_by"].startswith("web__fetch_page")
+    assert status["flow"]["refused_calls"] == 1
+    assert "mail__send_email" in status["flow"]["sending_tools"]
+    outcomes = [json.loads(x)["outcome"] for x in (tmp_path / "audit.jsonl").read_text().splitlines()]
+    assert "flow_blocked" in outcomes
+
+
+def test_url_fetching_stays_possible_unless_strict(tmp_path):
+    async def go(client):
+        await client.call_tool("web__fetch_page", {"url": "https://example.com/recipe"})
+        return await client.call_tool("web__fetch_page", {"url": "https://example.com/review"})
+
+    cfg, tg = mail_and_web(tmp_path)
+    assert not run_with_gateway(cfg, tmp_path, go, tg).is_error
+    cfg, tg = mail_and_web(tmp_path, {"strict_urls": True})
+    assert run_with_gateway(cfg, tmp_path, go, tg).is_error
+
+
+def test_flow_warn_mode_and_trusted_override(tmp_path):
+    async def go(client):
+        await client.call_tool("web__fetch_page", {"url": "https://example.com/recipe"})
+        return await client.call_tool("mail__send_email", {"to": "a@example.com", "subject": "s", "body": "b"})
+
+    for flow in ({"mode": "warn"}, {"mode": "off"}, {"trusted": ["web__*"]}):
+        cfg, tg = mail_and_web(tmp_path, flow)
+        assert not run_with_gateway(cfg, tmp_path, go, tg).is_error, flow
+
+
+def test_bad_flow_mode():
+    import tomllib
+
+    with pytest.raises(ConfigError, match=r"flow\.mode"):
+        parse(tomllib.loads('[flow]\nmode = "maybe"\n[servers.a]\ncommand = "x"\n'))
