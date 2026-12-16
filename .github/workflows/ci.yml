@@ -1,0 +1,19 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install "mcp-vigil @ git+https://github.com/ozgurcanyildiz/mcp-vigil" -e '.[dev]'
+      - run: ruff check src tests examples
+      - run: pytest
+      - name: Demo
+        working-directory: examples
+        run: mcp-gateway check -c demo.toml || test $? -eq 1

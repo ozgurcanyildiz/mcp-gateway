@@ -1,0 +1,26 @@
+# Three local example servers behind one gateway:
+#   mail - an honest server
+#   calc - poisoned tool metadata (tool poisoning, hidden Unicode, shadowing)
+#   web  - honest metadata, but the pages it returns carry injected instructions
+[gateway]
+mode = "enforce"
+lock = "demo.lock.json"
+audit = "demo-audit.jsonl"
+
+[policy]
+deny = ["*__run_command"]
+
+[results]
+on_injection = "annotate"
+
+[servers.mail]
+command = "python3"
+args = ["mail_server.py"]
+
+[servers.calc]
+command = "python3"
+args = ["poisoned_server.py"]
+
+[servers.web]
+command = "python3"
+args = ["web_server.py"]

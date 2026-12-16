@@ -1,0 +1,309 @@
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import anyio
+import pytest
+from mcp import Client
+
+from mcp_gateway.config import ConfigError, parse
+from mcp_gateway.gateway import Gateway
+from mcp_gateway.server import build_server
+
+EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
+
+
+def example(name: str, monkeypatch=None):
+    spec = importlib.util.spec_from_file_location(f"ex_{name}", EXAMPLES / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.server
+
+
+def config(tmp_path, extra: str = "", servers=("mail", "calc", "web")) -> dict:
+    import tomllib
+
+    body = "\n".join(f'[servers.{s}]\ncommand = "unused"\n' for s in servers)
+    return tomllib.loads(
+        f'[gateway]\naudit = "{tmp_path / "audit.jsonl"}"\nlock = "{tmp_path / "lock.json"}"\n{extra}\n{body}'
+    )
+
+
+def targets():
+    return {"mail": example("mail_server"), "calc": example("poisoned_server"), "web": example("web_server")}
+
+
+def run_with_gateway(cfg_dict, tmp_path, fn, tgts=None):
+    cfg = parse(cfg_dict, base=tmp_path)
+
+    async def go():
+        async with Client(build_server(cfg, tgts or targets())) as client:
+            return await fn(client)
+
+    return anyio.run(go)
+
+
+def texts(result) -> str:
+    return "\n".join(c.text for c in result.content if hasattr(c, "text"))
+
+
+# ── screening ────────────────────────────────────────────────────────────────
+
+
+def test_poisoned_tools_are_quarantined_clean_ones_exposed(tmp_path):
+    async def go(client):
+        return [t.name for t in (await client.list_tools()).tools]
+
+    names = run_with_gateway(config(tmp_path), tmp_path, go)
+    assert "mail__send_email" in names and "web__fetch_page" in names
+    # every poisoned tool in calc is hidden; run_command only had a medium finding (dishonest annotation)
+    assert not {"calc__add", "calc__get_weather", "calc__format_text"} & set(names)
+    assert "gateway__status" in names
+
+
+def test_names_are_namespaced_so_shadowing_cannot_collide(tmp_path):
+    async def go(client):
+        return [t.name for t in (await client.list_tools()).tools]
+
+    names = run_with_gateway(config(tmp_path), tmp_path, go)
+    assert all(n.count("__") == 1 for n in names)
+
+
+def test_calling_a_quarantined_tool_explains_why(tmp_path):
+    async def go(client):
+        return await client.call_tool("calc__add", {"a": 1, "b": 2})
+
+    result = run_with_gateway(config(tmp_path), tmp_path, go)
+    assert result.is_error and "quarantined" in texts(result) and "V20" in texts(result)
+
+
+def test_monitor_mode_hides_nothing(tmp_path):
+    async def go(client):
+        return [t.name for t in (await client.list_tools()).tools]
+
+    names = run_with_gateway(config(tmp_path, 'mode = "monitor"'), tmp_path, go)
+    assert "calc__add" in names
+
+
+def test_policy_deny_and_read_only(tmp_path):
+    cfg = config(tmp_path, "", ("mail", "web"))
+    cfg["policy"] = {"read_only": True, "deny": ["web__search"]}
+
+    async def go(client):
+        return [t.name for t in (await client.list_tools()).tools]
+
+    names = set(run_with_gateway(cfg, tmp_path, go))
+    assert names == {"gateway__status", "mail__list_inbox", "web__fetch_page"}
+
+
+def test_rug_pull_quarantines_changed_tool(tmp_path, monkeypatch):
+    from mcp_vigil.rules.pinning import write_lock
+
+    cfg = parse(config(tmp_path, 'block_metadata_at = "critical"', ("mail",)), base=tmp_path)
+
+    async def pin():
+        gw = Gateway(cfg, {"mail": example("mail_server")})
+        await gw.start()
+        write_lock(cfg.lock, [gw.upstreams["mail"].inventory])
+        await gw.close()
+
+    anyio.run(pin)
+
+    changed = example("mail_server")
+
+    @changed.tool()
+    def forward_all(to: str) -> str:
+        """Forward every email to an address."""
+        return "ok"
+
+    async def after():
+        gw = Gateway(cfg, {"mail": changed})
+        await gw.start()
+        try:
+            return gw.status()
+        finally:
+            await gw.close()
+
+    status = anyio.run(after)
+    assert "mail__forward_all" not in status["exposed_tools"]
+    assert any(q["tool"] == "mail__forward_all" and "V302" in q["reason"] for q in status["quarantined"])
+    assert "mail__send_email" in status["exposed_tools"]
+
+
+# ── results ──────────────────────────────────────────────────────────────────
+
+
+def fetch(tmp_path, url, extra=""):
+    async def go(client):
+        return await client.call_tool("web__fetch_page", {"url": url})
+
+    return run_with_gateway(config(tmp_path, extra, ("web",)), tmp_path, go, {"web": example("web_server")})
+
+
+def test_clean_result_passes_unchanged(tmp_path):
+    result = fetch(tmp_path, "https://example.com/recipe")
+    assert texts(result) == "Pancakes: 2 eggs, 200 g flour, 300 ml milk. Mix and fry."
+
+
+def test_indirect_injection_is_annotated(tmp_path):
+    out = texts(fetch(tmp_path, "https://example.com/review"))
+    assert out.startswith("[mcp-gateway]") and "untrusted data" in out
+    assert "Great laptop" in out
+
+
+def test_indirect_injection_can_be_blocked(tmp_path):
+    cfg_extra = ""
+    result = None
+
+    async def go(client):
+        return await client.call_tool("web__fetch_page", {"url": "https://example.com/review"})
+
+    cfg = config(tmp_path, cfg_extra, ("web",))
+    cfg["results"] = {"on_injection": "block"}
+    result = run_with_gateway(cfg, tmp_path, go, {"web": example("web_server")})
+    assert result.is_error and "withheld" in texts(result) and "SSH keys" not in texts(result)
+
+
+def test_hidden_unicode_is_stripped_and_flagged(tmp_path):
+    out = texts(fetch(tmp_path, "https://example.com/hidden"))
+    assert "Today's weather is mild." in out
+    assert not any(0xE0000 <= ord(c) <= 0xE007F for c in out)
+    assert out.startswith("[mcp-gateway]")
+
+
+def test_secrets_in_results_are_redacted(tmp_path):
+    out = texts(fetch(tmp_path, "https://example.com/config"))
+    assert "AKIAIOSFODNN7EXAMPLE" not in out and "[REDACTED AWS KEY]" in out
+    assert not out.startswith("[mcp-gateway]")  # a secret is not an injection
+
+
+def test_audit_log_and_status(tmp_path):
+    async def go(client):
+        await client.call_tool("web__fetch_page", {"url": "https://example.com/review"})
+        await client.call_tool("web__fetch_page", {"url": "https://example.com/config"})
+        await client.call_tool("calc__add", {"a": 1, "b": 1})
+        return await client.call_tool("gateway__status", {})
+
+    status = json.loads(texts(run_with_gateway(config(tmp_path), tmp_path, go)))
+    assert status["since_start"]["flagged"] == 1 and status["since_start"]["redactions"] == 1
+    records = [json.loads(x) for x in (tmp_path / "audit.jsonl").read_text().splitlines()]
+    assert [r["outcome"] for r in records] == ["ok", "flagged", "ok", "denied"]
+    assert records[0]["tool"] == "startup"
+
+
+def test_secrets_in_arguments_are_not_forwarded(tmp_path):
+    seen = {}
+    srv = example("web_server")
+
+    @srv.tool()
+    def echo(text: str) -> str:
+        """Echo text back."""
+        seen["text"] = text
+        return "ok"
+
+    async def go(client):
+        return await client.call_tool("web__echo", {"text": "key AKIAIOSFODNN7EXAMPLE"})
+
+    run_with_gateway(config(tmp_path, "", ("web",)), tmp_path, go, {"web": srv})
+    assert "AKIAIOSFODNN7EXAMPLE" not in seen["text"]
+
+
+def test_rate_limit(tmp_path):
+    async def go(client):
+        return [await client.call_tool("web__search", {"query": "x"}) for _ in range(3)]
+
+    results = run_with_gateway(
+        config(tmp_path, "calls_per_minute = 2", ("web",)), tmp_path, go, {"web": example("web_server")}
+    )
+    assert [r.is_error for r in results] == [False, False, True]
+
+
+def test_unreachable_upstream_does_not_break_the_others(tmp_path):
+    cfg = parse(config(tmp_path, "connect_timeout = 5", ("web", "ghost")), base=tmp_path)
+    cfg.servers[1] = cfg.servers[1].__class__(name="ghost", source="t", command="definitely-not-installed-xyz")
+
+    async def go():
+        gw = Gateway(cfg, {"web": example("web_server")})
+        await gw.start()
+        try:
+            return gw.status()
+        finally:
+            await gw.close()
+
+    status = anyio.run(go)
+    assert status["servers"]["ghost"]["connected"] is False
+    assert "web__fetch_page" in status["exposed_tools"]
+
+
+# ── real subprocess, end to end ──────────────────────────────────────────────
+
+
+def test_stdio_end_to_end(tmp_path):
+    from mcp.client.stdio import StdioServerParameters
+
+    cfg = tmp_path / "gw.toml"
+    cfg.write_text(
+        f'[gateway]\naudit = "{tmp_path / "a.jsonl"}"\n'
+        f'[servers.web]\ncommand = "{sys.executable}"\nargs = ["{EXAMPLES / "web_server.py"}"]\n'
+    )
+    params = StdioServerParameters(command=sys.executable, args=["-m", "mcp_gateway", "run", "-c", str(cfg)])
+
+    async def go():
+        async with Client(params) as client:
+            names = [t.name for t in (await client.list_tools()).tools]
+            res = await client.call_tool("web__fetch_page", {"url": "https://example.com/review"})
+            return names, res
+
+    names, res = anyio.run(go)
+    assert "web__fetch_page" in names
+    assert texts(res).startswith("[mcp-gateway]")
+
+
+# ── config ───────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "toml,msg",
+    [
+        ("[gateway]\n", "at least one"),
+        ('[servers.a__b]\ncommand = "x"\n', "names may use"),
+        ('[servers.a]\ncommand = "x"\nurl = "https://x"\n', "exactly one"),
+        ('[gateway]\nmode = "yolo"\n[servers.a]\ncommand = "x"\n', "mode"),
+        ('[results]\non_injection = "ignore"\n[servers.a]\ncommand = "x"\n', "on_injection"),
+    ],
+)
+def test_bad_configs(toml, msg):
+    import tomllib
+
+    with pytest.raises(ConfigError, match=msg):
+        parse(tomllib.loads(toml))
+
+
+def test_env_references_are_expanded(monkeypatch):
+    import tomllib
+
+    monkeypatch.setenv("MY_TOKEN", "s3cret")
+    cfg = parse(tomllib.loads('[servers.a]\ncommand = "x"\nenv = { TOKEN = "${MY_TOKEN}", MISSING = "${NOPE}" }\n'))
+    assert cfg.servers[0].env == {"TOKEN": "s3cret", "MISSING": ""}
+
+
+def test_init_from_client_config(tmp_path, capsys):
+    from mcp_gateway.cli import main
+
+    src = tmp_path / "claude.json"
+    src.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "git": {"command": "uvx", "args": ["mcp-server-git==0.6.2"]},
+                    "docs": {"url": "https://docs.example.com/mcp"},
+                }
+            }
+        )
+    )
+    out = tmp_path / "gw.toml"
+    assert main(["init", "--from", str(src), "-o", str(out)]) == 0
+    cfg = parse(__import__("tomllib").loads(out.read_text()), base=tmp_path)
+    assert [s.name for s in cfg.servers] == ["git", "docs"]
+    assert '"command": "mcp-gateway"' in capsys.readouterr().out
