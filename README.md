@@ -1,5 +1,7 @@
 # mcp-gateway
 
+[![ci](https://github.com/ozgurcanyildiz/mcp-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/ozgurcanyildiz/mcp-gateway/actions/workflows/ci.yml) ![license](https://img.shields.io/badge/license-MIT-blue) ![python](https://img.shields.io/badge/python-3.11%2B-blue)
+
 A security gateway for the [Model Context Protocol](https://modelcontextprotocol.io). Put it between
 your AI client (Claude, Cursor, VS Code, an agent framework) and your MCP servers. It is one MCP
 server to the client and an MCP client to each upstream server, and it guards both directions:
@@ -206,6 +208,10 @@ headers = { Authorization = "Bearer ${DOCS_TOKEN}" }
 Start in `monitor` mode for a day, read the audit log, then switch to `enforce`.
 
 ## Design notes
+
+The full threat model, with each threat, its control and the residual risk, is in
+[THREAT_MODEL.md](THREAT_MODEL.md).
+
 
 - **Namespacing.** Every tool is exposed as `server__tool`, so two servers can never present tools
   with the same name, and a policy can target a whole server with `server__*`.
