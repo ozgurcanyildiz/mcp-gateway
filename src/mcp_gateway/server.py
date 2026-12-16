@@ -41,6 +41,18 @@ def build_server(config: GatewayConfig, targets: dict[str, Any] | None = None) -
         gateway._downstream = ctx
         return await gateway.call_tool(params.name, params.arguments, params.input_responses, params.request_state)
 
+    async def on_list_prompts(ctx, params: types.PaginatedRequestParams | None) -> types.ListPromptsResult:
+        return types.ListPromptsResult(prompts=ctx.lifespan_context.list_prompts())
+
+    async def on_get_prompt(ctx, params: types.GetPromptRequestParams) -> types.GetPromptResult:
+        return await ctx.lifespan_context.get_prompt(params.name, params.arguments)
+
+    async def on_list_resources(ctx, params: types.PaginatedRequestParams | None) -> types.ListResourcesResult:
+        return types.ListResourcesResult(resources=ctx.lifespan_context.list_resources())
+
+    async def on_read_resource(ctx, params: types.ReadResourceRequestParams) -> types.ReadResourceResult:
+        return await ctx.lifespan_context.read_resource(str(params.uri))
+
     return Server(
         "mcp-gateway",
         version=__version__,
@@ -48,4 +60,8 @@ def build_server(config: GatewayConfig, targets: dict[str, Any] | None = None) -
         lifespan=lifespan,
         on_list_tools=on_list_tools,
         on_call_tool=on_call_tool,
+        on_list_prompts=on_list_prompts,
+        on_get_prompt=on_get_prompt,
+        on_list_resources=on_list_resources,
+        on_read_resource=on_read_resource,
     )

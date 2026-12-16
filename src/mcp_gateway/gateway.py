@@ -12,10 +12,10 @@ from typing import Any
 import anyio
 import mcp_types as types
 from mcp import Client
-from mcp_vigil.models import Finding, Inventory, ServerSpec, Severity, ToolInfo
+from mcp_vigil.models import Finding, Inventory, PromptInfo, ResourceInfo, ServerSpec, Severity, ToolInfo
 from mcp_vigil.rules import compare_lock, run_config_rules, run_tool_rules
 from mcp_vigil.rules.pinning import load_lock
-from mcp_vigil.scanner import _connection_target
+from mcp_vigil.scanner import _connection_target, _paged
 
 from .audit import AuditLog, RateLimiter
 from .config import GatewayConfig
@@ -32,6 +32,8 @@ class Upstream:
     spec: ServerSpec
     client: Client | None = None
     tools: dict[str, types.Tool] = field(default_factory=dict)
+    prompts: dict[str, types.Prompt] = field(default_factory=dict)
+    resources: dict[str, types.Resource] = field(default_factory=dict)  # by URI
     inventory: Inventory | None = None
     error: str | None = None
 
@@ -60,6 +62,8 @@ class Gateway:
         self.targets = targets or {}  # name -> in-process server object (tests) or transport
         self.upstreams: dict[str, Upstream] = {s.name: Upstream(s) for s in config.servers}
         self.exposed: dict[str, ExposedTool] = {}
+        self.exposed_prompts: dict[str, tuple[str, types.Prompt]] = {}  # public name -> (server, prompt)
+        self.exposed_resources: dict[str, tuple[str, types.Resource]] = {}  # uri -> (server, resource)
         self.quarantined: list[Quarantine] = []
         self.findings: list[Finding] = []
         self.audit = AuditLog(config.audit)
@@ -110,7 +114,18 @@ class Gateway:
                             cursor = page.next_cursor
                             if not cursor:
                                 break
-                        self._register(up, client, tools)
+                        caps = client.server_capabilities
+                        prompts = (
+                            await _paged(lambda c: client.list_prompts(cursor=c), "prompts")
+                            if caps is not None and caps.prompts is not None
+                            else []
+                        )
+                        resources = (
+                            await _paged(lambda c: client.list_resources(cursor=c), "resources")
+                            if caps is not None and caps.resources is not None
+                            else []
+                        )
+                        self._register(up, client, tools, prompts, resources)
                         ready.set()
                         await self._stop.wait()
                 except Exception as exc:
@@ -129,9 +144,18 @@ class Gateway:
             scope.cancel()
             up.error = f"timed out after {self.config.connect_timeout:g}s"
 
-    def _register(self, up: Upstream, client: Client, tools: list[types.Tool]) -> None:
+    def _register(
+        self,
+        up: Upstream,
+        client: Client,
+        tools: list[types.Tool],
+        prompts: list[types.Prompt] | None = None,
+        resources: list[types.Resource] | None = None,
+    ) -> None:
         up.client = client
         up.tools = {t.name: t for t in tools}
+        up.prompts = {p.name: p for p in prompts or []}
+        up.resources = {str(r.uri): r for r in resources or []}
         up.inventory = Inventory(
             spec=up.spec,
             server_name=client.server_info.name if client.server_info else None,
@@ -148,6 +172,11 @@ class Gateway:
                 )
                 for t in tools
             ],
+            prompts=[
+                PromptInfo(p.name, p.description or "", [(a.name, a.description or "") for a in p.arguments or []])
+                for p in up.prompts.values()
+            ],
+            resources=[ResourceInfo(r.name, str(r.uri), r.description or "") for r in up.resources.values()],
         )
 
     # ── screening ─────────────────────────────────────────────────────────
@@ -166,7 +195,7 @@ class Gateway:
 
         blocked: dict[tuple[str, str], Quarantine] = {}
         for f in findings:
-            tool = _tool_of(f.location)
+            tool = _item_of(f.location)
             if tool is None:
                 continue
             pinned_change = f.rule_id in {"V301", "V302"} and f.severity >= Severity.MEDIUM
@@ -195,6 +224,25 @@ class Gateway:
                 self.exposed[exposed.public_name] = exposed
                 info = next(i for i in up.inventory.tools if i.name == name)  # type: ignore[union-attr]
                 self.flow.register(exposed.public_name, info)
+            if (up.spec.name, "*") in hidden:
+                continue
+            for name, prompt in up.prompts.items():
+                if (up.spec.name, f"prompt:{name}") not in hidden:
+                    self.exposed_prompts[f"{up.spec.name}{SEP}{name}"] = (up.spec.name, prompt)
+            for uri, res in up.resources.items():
+                if (up.spec.name, f"resource:{res.name}") in hidden:
+                    continue
+                if uri in self.exposed_resources:  # first server wins; never let a second one answer for it
+                    self.quarantined.append(
+                        Quarantine(
+                            up.spec.name,
+                            f"resource:{res.name}",
+                            f"URI {uri} already served by {self.exposed_resources[uri][0]}",
+                            "V205",
+                        )
+                    )
+                    continue
+                self.exposed_resources[uri] = (up.spec.name, res)
 
     def _policy_denies(self, tool: ExposedTool) -> str | None:
         pol = self.config.policy
@@ -305,6 +353,62 @@ class Gateway:
         self.audit.write(name, arguments, outcome, _ms(t0), detail)
         return types.CallToolResult(content=content, is_error=bool(result.is_error) or blocked)
 
+    def list_prompts(self) -> list[types.Prompt]:
+        return [
+            p.model_copy(update={"name": name, "description": f"[{server}] {p.description or ''}".strip()})
+            for name, (server, p) in sorted(self.exposed_prompts.items())
+        ]
+
+    def list_resources(self) -> list[types.Resource]:
+        return [
+            r.model_copy(update={"description": f"[{server}] {r.description or ''}".strip()})
+            for _, (server, r) in sorted(self.exposed_resources.items())
+        ]
+
+    async def get_prompt(self, name: str, arguments: dict[str, str] | None) -> types.GetPromptResult:
+        entry = self.exposed_prompts.get(name)
+        if entry is None:
+            self.audit.write(name, arguments or {}, "denied", 0, "unknown or quarantined prompt")
+            raise ValueError(f"prompt '{name}' is not available through the gateway")
+        server, prompt = entry
+        client = self.upstreams[server].client
+        assert client is not None
+        result = await client.get_prompt(prompt.name, arguments)
+        messages, flagged = [], False
+        for msg in result.messages:
+            text = _block_text(msg.content)
+            if text is not None:
+                out = sanitize(text, self.config.results, self.config.max_result_chars, self.config.enforcing)
+                flagged = flagged or out.flagged
+                msg = msg.model_copy(update={"content": _with_text(msg.content, out.text)})
+            messages.append(msg)
+        self.audit.write(name, arguments or {}, "flagged" if flagged else "ok", 0)
+        return result.model_copy(update={"messages": messages})
+
+    async def read_resource(self, uri: str) -> types.ReadResourceResult:
+        entry = self.exposed_resources.get(uri)
+        if entry is None:
+            self.audit.write(f"resource:{uri}", {}, "denied", 0, "unknown or quarantined resource")
+            raise ValueError(f"resource '{uri}' is not available through the gateway")
+        server, _ = entry
+        if not self.limiter.allow():
+            raise ValueError(f"rate limit of {self.config.calls_per_minute} calls/minute reached")
+        client = self.upstreams[server].client
+        assert client is not None
+        result = await client.read_resource(uri)
+        contents, flagged = [], False
+        for item in result.contents:
+            if isinstance(item, types.TextResourceContents):
+                out = sanitize(item.text, self.config.results, self.config.max_result_chars, self.config.enforcing)
+                flagged = flagged or out.flagged
+                self.stats["redactions"] += out.redactions
+                item = item.model_copy(update={"text": out.text})
+            contents.append(item)
+        self.flow.after_call(f"{server}{SEP}resource", flagged)
+        self.stats["flagged"] += int(flagged)
+        self.audit.write(f"resource:{uri}", {}, "flagged" if flagged else "ok", 0)
+        return result.model_copy(update={"contents": contents})
+
     async def _call_upstream(
         self, ex: ExposedTool, args: dict[str, Any], responses: dict[str, Any] | None, state: str | None
     ) -> types.CallToolResult | types.InputRequiredResult:
@@ -361,6 +465,8 @@ class Gateway:
                 for n, u in self.upstreams.items()
             },
             "exposed_tools": sorted(self.exposed),
+            "exposed_prompts": sorted(self.exposed_prompts),
+            "exposed_resources": sorted(self.exposed_resources),
             "quarantined": [{"tool": f"{q.server}{SEP}{q.tool}", "reason": q.reason} for q in self.quarantined],
             "since_start": dict(self.stats),
             "flow": self.flow.summary(),
@@ -373,15 +479,17 @@ class Gateway:
         )
 
 
-def _tool_of(location: str) -> str | None:
-    # "tool:add.description" -> "add";  "tool:add" -> "add"
-    if not location.startswith("tool:"):
-        return None
-    rest = location[5:]
-    for sep in (".schema", ".description", ".name", ".title", ".annotations"):
-        if sep in rest:
-            return rest.split(sep, 1)[0]
-    return rest
+def _item_of(location: str) -> str | None:
+    """'tool:add.description' -> 'add'; 'prompt:triage.arg.x' -> 'prompt:triage'; others -> None."""
+    for kind in ("tool:", "prompt:", "resource:"):
+        if location.startswith(kind):
+            rest = location[len(kind) :]
+            for sep in (".schema", ".description", ".name", ".title", ".annotations", ".arg."):
+                if sep in rest:
+                    rest = rest.split(sep, 1)[0]
+                    break
+            return rest if kind == "tool:" else f"{kind}{rest}"
+    return None
 
 
 def _block_text(block: Any) -> str | None:

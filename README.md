@@ -21,6 +21,9 @@ server to the client and an MCP client to each upstream server, and it guards bo
   run time.
 - **When a server asks the user something:** the question is relayed with the server's name in front.
   Forms that try to collect passwords or tokens are refused.
+- **Prompts and resources too:** upstream prompts are screened like tools and namespaced
+  (`server__prompt`). Resource contents are sanitized like tool results, and a flagged resource
+  taints the session. Two servers claiming the same resource URI is treated as shadowing.
 - **Always:** every call is written to a JSONL audit log (arguments redacted), and the
   `gateway__status` tool shows what was quarantined and why.
 
@@ -202,7 +205,7 @@ Start in `monitor` mode for a day, read the audit log, then switch to `enforce`.
   that no regex matches. The gateway lowers the odds and leaves a trail; least privilege (a tight
   `allow` list, `read_only`) is what bounds the damage.
 - Images and binary resources pass through unscanned.
-- The client sees only tools. Upstream prompts and resources are not proxied yet.
+- Resource templates and subscriptions are not proxied; static resources and prompts are.
 - Streaming progress notifications from upstream servers are not forwarded.
 - Sampling and roots requests from upstream servers are refused, not forwarded.
 
@@ -211,7 +214,7 @@ Start in `monitor` mode for a day, read the audit log, then switch to `enforce`.
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -e ../mcp-vigil -e '.[dev]'
-pytest            # 33 tests, including a real stdio round trip
+pytest            # 35 tests, including a real stdio round trip
 ruff check src tests examples
 ```
 

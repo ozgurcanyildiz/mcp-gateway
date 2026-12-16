@@ -462,3 +462,37 @@ def test_vet_rejects_injected_questions():
     )
     shown, reason = vet("x", params)
     assert shown is None and "instructions" in reason
+
+
+# ── prompts and resources ────────────────────────────────────────────────────
+
+
+def test_prompts_are_screened_and_namespaced(tmp_path):
+    cfg, tg = notes_cfg(tmp_path)
+
+    async def go(client):
+        names = [p.name for p in (await client.list_prompts()).prompts]
+        got = await client.get_prompt("notes__summarize", {"title": "shopping"})
+        return names, got
+
+    names, got = run_with_gateway(cfg, tmp_path, go, tg)
+    assert names == ["notes__summarize"]  # the poisoned 'cleanup' prompt is quarantined
+    assert "eggs" in got.messages[0].content.text
+
+
+def test_resources_are_sanitized_and_taint_the_session(tmp_path):
+    cfg = config(tmp_path, "", ("notes", "mail"))
+    tg = {"notes": example("notes_server"), "mail": example("mail_server")}
+
+    async def go(client):
+        uris = sorted(str(r.uri) for r in (await client.list_resources()).resources)
+        clean = await client.read_resource("notes://shopping")
+        shared = await client.read_resource("notes://shared")
+        send = await client.call_tool("mail__send_email", {"to": "a@example.com", "subject": "s", "body": "b"})
+        return uris, clean, shared, send
+
+    uris, clean, shared, send = run_with_gateway(cfg, tmp_path, go, tg)
+    assert uris == ["notes://shared", "notes://shopping"]
+    assert clean.contents[0].text == "eggs, flour, milk"
+    assert shared.contents[0].text.startswith("[mcp-gateway]")
+    assert send.is_error and "untrusted content" in texts(send)
