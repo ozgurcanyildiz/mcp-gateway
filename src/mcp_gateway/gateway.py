@@ -19,6 +19,7 @@ from mcp_vigil.scanner import _connection_target
 
 from .audit import AuditLog, RateLimiter
 from .config import GatewayConfig
+from .elicit import DECLINE, vet, vet_input_required
 from .flow import FlowTracker
 from .sanitize import redact, sanitize
 
@@ -65,6 +66,8 @@ class Gateway:
         self.limiter = RateLimiter(config.calls_per_minute)
         self.stats = {"calls": 0, "blocked": 0, "flagged": 0, "redactions": 0}
         self.flow = FlowTracker(config.flow)
+        self._downstream: Any = None  # request context of the call in flight (legacy elicitation path)
+        self._auto_decline: dict[str, list[str]] = {}  # upstream request_state -> input keys we refused
         self._stack: AsyncExitStack | None = None
 
     # ── lifecycle ─────────────────────────────────────────────────────────
@@ -98,7 +101,7 @@ class Gateway:
         async def hold() -> None:
             with scope:
                 try:
-                    async with Client(target) as client:
+                    async with Client(target, elicitation_callback=self._elicitation_callback(up.spec.name)) as client:
                         tools: list[types.Tool] = []
                         cursor = None
                         for _ in range(50):
@@ -230,7 +233,13 @@ class Gateway:
             )
         return tools
 
-    async def call_tool(self, name: str, arguments: dict[str, Any] | None) -> types.CallToolResult:
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None,
+        input_responses: dict[str, Any] | None = None,
+        request_state: str | None = None,
+    ) -> types.CallToolResult | types.InputRequiredResult:
         arguments = arguments or {}
         t0 = time.perf_counter()
         if name == STATUS_TOOL:
@@ -255,14 +264,16 @@ class Gateway:
 
         # Arguments leave the machine; never forward a credential the model picked up somewhere.
         safe_args = json.loads(redact(json.dumps(arguments))[0]) if self.config.results.redact_secrets else arguments
-        client = self.upstreams[ex.server].client
-        assert client is not None
         self.stats["calls"] += 1
         try:
-            result = await client.call_tool(ex.original.name, safe_args)
+            result = await self._call_upstream(ex, safe_args, input_responses, request_state)
         except Exception as exc:
             self.audit.write(name, arguments, "error", _ms(t0), str(exc))
             return _text(f"[mcp-gateway] upstream server '{ex.server}' failed: {type(exc).__name__}", error=True)
+        if isinstance(result, types.InputRequiredResult):
+            asks = "; ".join(getattr(r.params, "message", "") for r in result.input_requests.values())
+            self.audit.write(name, arguments, "input_required", _ms(t0), asks[:300])
+            return result
 
         content: list[Any] = []
         hits, redactions, blocked = [], 0, False
@@ -293,6 +304,53 @@ class Gateway:
             detail = (detail + "; " if detail else "") + f"{redactions} secret(s) redacted"
         self.audit.write(name, arguments, outcome, _ms(t0), detail)
         return types.CallToolResult(content=content, is_error=bool(result.is_error) or blocked)
+
+    async def _call_upstream(
+        self, ex: ExposedTool, args: dict[str, Any], responses: dict[str, Any] | None, state: str | None
+    ) -> types.CallToolResult | types.InputRequiredResult:
+        client = self.upstreams[ex.server].client
+        assert client is not None
+        responses = dict(responses or {})
+        if state and state in self._auto_decline:
+            responses.update({k: DECLINE for k in self._auto_decline.pop(state)})
+        for _ in range(5):
+            result = await client.session.call_tool(
+                ex.original.name,
+                args,
+                input_responses=responses or None,
+                request_state=state,
+                allow_input_required=True,
+            )
+            if not isinstance(result, types.InputRequiredResult):
+                return result
+            forward, refused = vet_input_required(ex.server, result)
+            for reason in refused.values():
+                self.audit.write(ex.public_name, {}, "elicitation_refused", 0, reason)
+            if forward.input_requests:
+                if refused and result.request_state:
+                    self._auto_decline[result.request_state] = list(refused)
+                return forward
+            responses, state = {k: DECLINE for k in refused}, result.request_state
+        raise RuntimeError("upstream kept asking for input")
+
+    def _elicitation_callback(self, server: str):
+        """Legacy upstreams ask through the back channel; relay to the user if the client can answer."""
+
+        async def callback(context: Any, params: Any) -> types.ElicitResult:
+            vetted, reason = vet(server, params)
+            if reason:
+                self.audit.write(f"{server}{SEP}*", {}, "elicitation_refused", 0, reason)
+                return DECLINE
+            ctx = self._downstream
+            schema = getattr(vetted, "requested_schema", None)
+            if ctx is None or schema is None:
+                return DECLINE
+            try:
+                return await ctx.session.elicit_form(vetted.message, schema, related_request_id=ctx.request_id)
+            except Exception:
+                return DECLINE  # the client cannot ask the user: fail closed
+
+        return callback
 
     # ── reporting ─────────────────────────────────────────────────────────
     def status(self) -> dict[str, Any]:

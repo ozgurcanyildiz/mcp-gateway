@@ -34,8 +34,12 @@ def build_server(config: GatewayConfig, targets: dict[str, Any] | None = None) -
     async def on_list_tools(ctx, params: types.PaginatedRequestParams | None) -> types.ListToolsResult:
         return types.ListToolsResult(tools=ctx.lifespan_context.list_tools())
 
-    async def on_call_tool(ctx, params: types.CallToolRequestParams) -> types.CallToolResult:
-        return await ctx.lifespan_context.call_tool(params.name, params.arguments)
+    async def on_call_tool(
+        ctx, params: types.CallToolRequestParams
+    ) -> types.CallToolResult | types.InputRequiredResult:
+        gateway: Gateway = ctx.lifespan_context
+        gateway._downstream = ctx
+        return await gateway.call_tool(params.name, params.arguments, params.input_responses, params.request_state)
 
     return Server(
         "mcp-gateway",
